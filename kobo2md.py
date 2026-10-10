@@ -8,6 +8,7 @@ and each note records its Kobo bookmark ID so a highlight is never written twice
 import argparse
 import contextlib
 import glob
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,8 @@ SNIPPET_CHARS = 60
 TRAILING = ' .,;:-–—'
 WINDOWS_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(\..*)?$', re.IGNORECASE)
 KOBO_ID = re.compile(r'^kobo_id: "([^"\n]+)"$', re.MULTILINE)
+KOBO_HASH = re.compile(r'^kobo_hash: "([0-9a-f]+)"$', re.MULTILINE)
+FRONT_MATTER = re.compile(r'\A(---\n.*?\n---\n)(.*)\Z', re.DOTALL)
 
 QUERY = '''
 SELECT b.BookmarkID, b.Type, b.Text, b.Annotation, b.DateCreated, b.DateModified,
@@ -148,18 +151,9 @@ def read_highlights(db_path):
     ]
 
 
-def render_note(h, tags):
-    lines = ['---', f'title: {yaml_str(h["title"])}', 'author:']
-    lines += [f'  - {yaml_str(f"[[{a}]]")}' for a in split_authors(h['author'])]
-    lines += [
-        f'type: {h["type"] or "highlight"}',
-        f'highlighted: {h["created"][:10]}',
-        f'created: {date.today().isoformat()}',
-        f'kobo_id: {yaml_str(h["id"])}',
-        'tags:',
-    ]
-    lines += [f'  - {yaml_str(t)}' for t in tags]
-    lines += ['---']
+def render_body(h):
+    """The part of a note that comes from the Kobo: the highlight, then your note."""
+    lines = []
     if h['text']:
         text = re.sub(r'[ \t]+', ' ', h['text'])
         text = re.sub(r'\n\s*\n\s*', '\n\n', text)  # one blank line between paragraphs
@@ -169,6 +163,64 @@ def render_note(h, tags):
             lines.append('')
         lines.append(h['annotation'])
     return '\n'.join(lines) + '\n'
+
+
+def body_hash(body):
+    """Fingerprint of a note's body, to tell whether it was edited since it was written.
+
+    Ignores line endings and trailing whitespace, which editors and sync tools may change.
+    """
+    body = body.replace('\r\n', '\n').rstrip()
+    return hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]
+
+
+def render_note(h, tags):
+    body = render_body(h)
+    lines = ['---', f'title: {yaml_str(h["title"])}', 'author:']
+    lines += [f'  - {yaml_str(f"[[{a}]]")}' for a in split_authors(h['author'])]
+    lines += [
+        f'type: {h["type"] or "highlight"}',
+        f'highlighted: {h["created"][:10]}',
+        f'created: {date.today().isoformat()}',
+        f'kobo_id: {yaml_str(h["id"])}',
+        f'kobo_hash: "{body_hash(body)}"',
+        'tags:',
+    ]
+    lines += [f'  - {yaml_str(t)}' for t in tags]
+    lines += ['---']
+    return '\n'.join(lines) + '\n' + body
+
+
+def update_note(path, h, dry_run):
+    """Bring an exported note up to date with its highlight on the Kobo.
+
+    Returns 'same' when the note already says what the Kobo does, 'updated' when its
+    body was rewritten, 'edited' when it was left alone because you changed it since
+    it was exported, and 'unknown' when it was exported before kobo_hash existed.
+    The front matter, name and folder are kept as they are.
+    """
+    try:
+        with open(path, encoding='utf-8', newline='') as f:
+            content = f.read()
+    except UnicodeDecodeError:
+        return 'edited'
+    match = FRONT_MATTER.match(content.replace('\r\n', '\n'))
+    if not match:
+        return 'edited'
+    front, body = match.groups()
+    new_body = render_body(h)
+    if body_hash(body) == body_hash(new_body):
+        return 'same'  # e.g. only the highlight colour changed
+    stored = KOBO_HASH.search(front)
+    if not stored:
+        return 'unknown'
+    if stored[1] != body_hash(body):
+        return 'edited'
+    if not dry_run:
+        front = KOBO_HASH.sub(f'kobo_hash: "{body_hash(new_body)}"', front)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(front + new_body)
+    return 'updated'
 
 
 def note_base(h):
@@ -192,20 +244,21 @@ def unique_path(out_dir, base, taken):
     return path
 
 
-def exported_ids(notes_dirs):
-    """IDs of the highlights already exported, from the kobo_id property of every note under notes_dirs."""
+def exported_notes(notes_dirs):
+    """The note of each highlight already exported, by ID, from the kobo_id property of every note under notes_dirs."""
     paths = set()
     for top in notes_dirs:
         for root, subdirs, files in os.walk(top):
             # Skip .git, .obsidian, .trash and the like.
             subdirs[:] = [d for d in subdirs if not d.startswith('.')]
             paths.update(os.path.join(root, name) for name in files if name.endswith('.md'))
-    ids = set()
-    for path in paths:
+    notes = {}
+    for path in sorted(paths):
         # Notes written by other tools may not be UTF-8; the kobo_id line still is.
         with open(path, encoding='utf-8', errors='replace') as f:
-            ids.update(KOBO_ID.findall(f.read(4096)))
-    return ids
+            for kobo_id in KOBO_ID.findall(f.read(4096)):
+                notes.setdefault(kobo_id, path)
+    return notes
 
 
 def default_state_path():
@@ -248,7 +301,11 @@ def save_state(path, state):
 
 
 def export_device(db, device, args, state, out_dir, done, taken, tags):
-    """Export one Kobo's delta; returns the number of notes written."""
+    """Export one Kobo's delta, and update the notes of highlights changed since they were exported.
+
+    `done` maps the ID of every highlight already exported to its note.
+    Returns the number of notes written.
+    """
     last_sync = state.get('devices', {}).get(device, {}).get('last_sync', EPOCH)
     if args.all:
         since = EPOCH
@@ -263,21 +320,41 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
         print(f'Nothing new from {device} since {since}.')
         return 0
 
+    dry = ' (dry run)' if args.dry_run else ''
+    updated = 0
+    for h in delta:
+        path = done.get(h['id'])
+        # Skip notes not exported yet, and ones written in this run from another Kobo.
+        if path is None or path.casefold() in taken:
+            continue
+        result = update_note(path, h, args.dry_run)
+        if result == 'updated':
+            updated += 1
+            print(f'↻ {path}{dry}')
+        # Report a note left as is once, not on every run with --all or an old --since.
+        elif h['modified'] > last_sync and result == 'edited':
+            print(f'~ {path}: changed on the Kobo, but you edited the note; left as is')
+        elif h['modified'] > last_sync and result == 'unknown':
+            print(f'~ {path}: changed on the Kobo, but the note was exported by an older '
+                  'kobo2md; left as is')
+
     new = [h for h in delta if h['id'] not in done]
     for h in new:
         path = unique_path(out_dir, note_base(h), taken)
         if not args.dry_run:
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(render_note(h, tags))
-        done.add(h['id'])  # the same highlight can be on several Kobos
-        print(f'✓ {path}' + (' (dry run)' if args.dry_run else ''))
+        done[h['id']] = path  # the same highlight can be on several Kobos
+        print(f'✓ {path}{dry}')
 
     if not args.dry_run:
         latest = max(max(h['created'], h['modified']) for h in highlights)
         entry = state.setdefault('devices', {}).setdefault(device, {})
         entry['last_sync'] = max(latest, last_sync)
     books = len({h['volume'] for h in new})
-    print(f'{len(new)} note(s) from {books} book(s) on {device}.' if new else f'Nothing new to add from {device}.')
+    done_here = [f'{len(new)} note(s) from {books} book(s)'] if new else []
+    done_here += [f'{updated} note(s) updated'] if updated else []
+    print(f'{", ".join(done_here)} on {device}.' if done_here else f'Nothing new to add from {device}.')
     return len(new)
 
 
@@ -343,7 +420,7 @@ def main():
         return 1
 
     try:
-        done = exported_ids(notes_dirs)
+        done = exported_notes(notes_dirs)
     except OSError as exc:
         print(f'✗ {exc}', file=sys.stderr)
         return 1
