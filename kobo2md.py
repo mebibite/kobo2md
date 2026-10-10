@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""kobo2md — export Kobo highlights and notes to Markdown notes, one per highlight.
+
+Only highlights created or changed since the last run are exported (the delta),
+and each note records its Kobo bookmark ID so a highlight is never written twice.
+"""
+
+import argparse
+import contextlib
+import glob
+import json
+import os
+import re
+import shutil
+import string
+import sqlite3
+import sys
+import tempfile
+import unicodedata
+from datetime import date, datetime
+
+KOBO_DB = os.path.join('.kobo', 'KoboReader.sqlite')
+# Where to look without a mount table; a Kobo's volume can be KOBOeReader, 'KOBOeReader 1', …
+MOUNT_GLOBS = ['/Volumes/*', '/run/media/*/*', '/media/*/*', '/media/*', '/mnt/*']
+KOBO_FS_TYPES = {'vfat', 'msdos', 'exfat', 'fuseblk'}
+EPOCH = '1970-01-01 00:00:00'
+MAX_NAME_BYTES = 200
+SNIPPET_CHARS = 60
+# Left over at the end of a cut name: spaces and punctuation that don't end a word.
+TRAILING = ' .,;:-–—'
+WINDOWS_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(\..*)?$', re.IGNORECASE)
+KOBO_ID = re.compile(r'^kobo_id: "([^"\n]+)"$', re.MULTILINE)
+
+QUERY = '''
+SELECT b.BookmarkID, b.Type, b.Text, b.Annotation, b.DateCreated, b.DateModified,
+       b.VolumeID, c.Title, c.Attribution
+FROM Bookmark b
+JOIN content c ON b.VolumeID = c.ContentID
+WHERE COALESCE(TRIM(b.Text), '') != '' OR COALESCE(TRIM(b.Annotation), '') != ''
+ORDER BY c.Title, b.VolumeID, b.ContentID, b.ChapterProgress, b.DateCreated
+'''
+
+
+def mount_points():
+    if os.name == 'nt':
+        return [f'{letter}:\\' for letter in string.ascii_uppercase]
+    try:
+        # Linux: the mount table, FAT-family file systems only, so a stalled network
+        # share can't hang the scan. Spaces in mount points are escaped as \040.
+        with open('/proc/mounts', encoding='utf-8') as f:
+            return [
+                re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[1])
+                for line in f if line.split()[2] in KOBO_FS_TYPES
+            ]
+    except OSError:
+        # macOS and other systems without /proc.
+        return [p for pattern in MOUNT_GLOBS for p in glob.glob(pattern)]
+
+
+def find_databases():
+    """KoboReader.sqlite on every connected Kobo, whatever its volume is called."""
+    found = {}
+    for point in mount_points():
+        db = os.path.join(point, KOBO_DB)
+        if os.path.isfile(db):
+            found.setdefault(os.path.realpath(db), db)
+    return sorted(found.values())
+
+
+def normalize_date(value):
+    """Kobo dates come as '2024-05-01T12:34:56Z', '...T12:34:56.000' and so on."""
+    if not value:
+        return EPOCH
+    value = value.strip().replace('Z', '')
+    try:
+        return datetime.fromisoformat(value).strftime('%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        raise ValueError(f'invalid date: {value!r}')
+
+
+def since_date(value):
+    """--since, checked before any Kobo is read."""
+    try:
+        return normalize_date(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def safe_filename(title):
+    """A note name valid on Linux, macOS and Windows."""
+    name = clean_name(title) or 'Untitled'
+    # Windows reserves device names.
+    return f'_{name}' if WINDOWS_RESERVED.match(name) else name
+
+
+def clean_name(text):
+    """`text` as part of a note name, cut at a whole word; may be empty."""
+    name = unicodedata.normalize('NFC', text or '')
+    # Drop invisible format characters (soft hyphens, zero-width spaces, …).
+    name = ''.join(c for c in name if unicodedata.category(c) != 'Cf')
+    # Windows forbids <>:"/\\|?* and control characters; # ^ [ ] break wiki-style [[links]].
+    name = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f\x7f]', ' ', name)
+    name = re.sub(r'\s+', ' ', name).strip().lstrip('.')
+    # Keep well under the 255-byte name limit, leaving room for ' 99.md'.
+    # word_prefix also drops trailing dots and spaces, which Windows doesn't allow.
+    return word_prefix(name, name.encode('utf-8')[:MAX_NAME_BYTES].decode('utf-8', 'ignore'))
+
+
+def word_prefix(text, cut):
+    """Back `cut`, a prefix of `text`, up to the end of its last whole word."""
+    if len(cut) < len(text) and not text[len(cut)].isspace() and ' ' in cut.strip():
+        cut = cut.rstrip().rsplit(' ', 1)[0]
+    return cut.rstrip(TRAILING)
+
+
+def yaml_str(value):
+    return json.dumps(re.sub(r'\s+', ' ', value).strip(), ensure_ascii=False)
+
+
+def split_authors(attribution):
+    return [a.strip() for a in re.split(r'\s*(?:,|;|&|\band\b)\s*', attribution or '') if a.strip()]
+
+
+def read_highlights(db_path):
+    # Work on a copy: the device may still be writing, and we never want to touch it.
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, 'KoboReader.sqlite')
+        shutil.copy(db_path, copy)
+        for suffix in ('-wal', '-shm'):
+            if os.path.exists(db_path + suffix):
+                shutil.copy(db_path + suffix, copy + suffix)
+        # Close the connection before the folder is removed: Windows can't delete open files.
+        with contextlib.closing(sqlite3.connect(copy)) as conn:
+            rows = conn.execute(QUERY).fetchall()
+    return [
+        {
+            'id': r[0],
+            'type': r[1],
+            'text': (r[2] or '').strip(),
+            'annotation': (r[3] or '').strip(),
+            'created': normalize_date(r[4]),
+            'modified': normalize_date(r[5]),
+            'volume': r[6],
+            'title': r[7] or 'Untitled',
+            'author': r[8] or '',
+        }
+        for r in rows
+    ]
+
+
+def render_note(h, tags):
+    lines = ['---', f'title: {yaml_str(h["title"])}', 'author:']
+    lines += [f'  - {yaml_str(f"[[{a}]]")}' for a in split_authors(h['author'])]
+    lines += [
+        f'type: {h["type"] or "highlight"}',
+        f'highlighted: {h["created"][:10]}',
+        f'created: {date.today().isoformat()}',
+        f'kobo_id: {yaml_str(h["id"])}',
+        'tags:',
+    ]
+    lines += [f'  - {yaml_str(t)}' for t in tags]
+    lines += ['---']
+    if h['text']:
+        text = re.sub(r'[ \t]+', ' ', h['text'])
+        text = re.sub(r'\n\s*\n\s*', '\n\n', text)  # one blank line between paragraphs
+        lines += ['> ' + line.strip() if line.strip() else '>' for line in text.splitlines()]
+    if h['annotation']:
+        if h['text']:
+            lines.append('')
+        lines.append(h['annotation'])
+    return '\n'.join(lines) + '\n'
+
+
+def note_base(h):
+    """'<Book> - <first words of the highlight>', cut on a word boundary."""
+    snippet = clean_name(h['text'] or h['annotation'])
+    snippet = word_prefix(snippet, snippet[:SNIPPET_CHARS])
+    # Shorten a long book title so the snippet still fits in the name.
+    title = clean_name(h['title']) or 'Untitled'
+    title = word_prefix(title, title.encode('utf-8')[:MAX_NAME_BYTES // 2].decode('utf-8', 'ignore'))
+    return safe_filename(f'{title} - {snippet}' if snippet else title)
+
+
+def unique_path(out_dir, base, taken):
+    path = os.path.join(out_dir, f'{base}.md')
+    i = 1
+    # macOS and Windows file systems are case-insensitive: 'Dune' and 'dune' collide.
+    while os.path.exists(path) or path.casefold() in taken:
+        path = os.path.join(out_dir, f'{base} {i}.md')
+        i += 1
+    taken.add(path.casefold())
+    return path
+
+
+def exported_ids(notes_dirs):
+    """IDs of the highlights already exported, from the kobo_id property of every note under notes_dirs."""
+    paths = set()
+    for top in notes_dirs:
+        for root, subdirs, files in os.walk(top):
+            # Skip .git, .obsidian, .trash and the like.
+            subdirs[:] = [d for d in subdirs if not d.startswith('.')]
+            paths.update(os.path.join(root, name) for name in files if name.endswith('.md'))
+    ids = set()
+    for path in paths:
+        # Notes written by other tools may not be UTF-8; the kobo_id line still is.
+        with open(path, encoding='utf-8', errors='replace') as f:
+            ids.update(KOBO_ID.findall(f.read(4096)))
+    return ids
+
+
+def default_state_path():
+    """Where per-user app state lives on each OS."""
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser(r'~\AppData\Local')
+    elif sys.platform == 'darwin':
+        base = os.path.expanduser('~/Library/Application Support')
+    else:
+        base = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+    return os.path.join(base, 'kobo2md', 'state.json')
+
+
+def device_id(db_path):
+    """The Kobo's serial number: the first field of .kobo/version, next to the database."""
+    try:
+        with open(os.path.join(os.path.dirname(db_path), 'version'), encoding='utf-8') as f:
+            serial = f.read().split(',')[0].strip()
+    except OSError:
+        return None
+    return serial or None
+
+
+def load_state(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    # Write then rename, so an interrupted run never leaves a broken state file.
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(state, f, indent=2)
+        f.write('\n')
+    os.replace(tmp, path)
+
+
+def export_device(db, device, args, state, out_dir, done, taken, tags):
+    """Export one Kobo's delta; returns the number of notes written."""
+    last_sync = state.get('devices', {}).get(device, {}).get('last_sync', EPOCH)
+    if args.all:
+        since = EPOCH
+    elif args.since:
+        since = args.since
+    else:
+        since = last_sync
+    highlights = read_highlights(db)
+
+    delta = [h for h in highlights if h['created'] > since or h['modified'] > since]
+    if not delta:
+        print(f'Nothing new from {device} since {since}.')
+        return 0
+
+    new = [h for h in delta if h['id'] not in done]
+    for h in new:
+        path = unique_path(out_dir, note_base(h), taken)
+        if not args.dry_run:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(render_note(h, tags))
+        done.add(h['id'])  # the same highlight can be on several Kobos
+        print(f'✓ {path}' + (' (dry run)' if args.dry_run else ''))
+
+    if not args.dry_run:
+        latest = max(max(h['created'], h['modified']) for h in highlights)
+        entry = state.setdefault('devices', {}).setdefault(device, {})
+        entry['last_sync'] = max(latest, last_sync)
+    books = len({h['volume'] for h in new})
+    print(f'{len(new)} note(s) from {books} book(s) on {device}.' if new else f'Nothing new to add from {device}.')
+    return len(new)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Export Kobo highlights and notes to Markdown notes, one per highlight. '
+                    'Only highlights created or changed since the last run are exported.')
+    parser.add_argument('-o', '--output', metavar='DIR', default=os.environ.get('KOBO2MD_OUTPUT', '.'),
+                        help='output directory (default: $KOBO2MD_OUTPUT, else the current directory)')
+    parser.add_argument('-d', '--db', metavar='FILE', default=os.environ.get('KOBO2MD_DB'),
+                        help='path to KoboReader.sqlite (default: $KOBO2MD_DB, else every connected Kobo)')
+    parser.add_argument('-D', '--device', metavar='NAME',
+                        help='name to keep the delta date under (default: the Kobo serial number, else "default")')
+    parser.add_argument('--notes', metavar='DIR', action='append',
+                        help='folder to search recursively for notes already exported, e.g. where you '
+                             'move them out of --output; repeatable (default: $KOBO2MD_NOTES, '
+                             f'{os.pathsep}-separated, else the output directory)')
+    parser.add_argument('--state', metavar='FILE', default=os.environ.get('KOBO2MD_STATE'),
+                        help=f'state file holding the delta dates (default: $KOBO2MD_STATE, else {default_state_path().replace("%", "%%")})')
+    parser.add_argument('-t', '--tag', metavar='TAG', action='append', dest='tags',
+                        help='tag to add to the notes; repeatable (default: kobo)')
+    parser.add_argument('--since', metavar='DATE', type=since_date,
+                        help='export highlights changed after DATE, as "YYYY-MM-DD[ HH:MM:SS]" in UTC, '
+                             'instead of since the last run')
+    parser.add_argument('-a', '--all', action='store_true',
+                        help='consider every highlight, not just the delta (already-exported ones are still skipped)')
+    parser.add_argument('-n', '--dry-run', action='store_true',
+                        help='show what would be exported without writing anything')
+    args = parser.parse_args()
+    # A Windows console or a redirected stdout may not be able to encode ✓, ✗ or book titles.
+    # Line buffering keeps errors next to their device's header when output is piped.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors='replace', line_buffering=True)
+    tags = args.tags or ['kobo']
+
+    if args.db:
+        if not os.path.isfile(args.db):
+            print(f'✗ {args.db} not found.', file=sys.stderr)
+            return 1
+        dbs = [args.db]
+    else:
+        dbs = find_databases()
+        if not dbs:
+            print('✗ No Kobo found. Is your Kobo connected and mounted? (or pass --db)', file=sys.stderr)
+            return 1
+        if args.device and len(dbs) > 1:
+            print(f'✗ --device needs --db when several Kobos are connected ({len(dbs)} found).', file=sys.stderr)
+            return 2
+
+    out_dir = os.path.expanduser(args.output)
+    os.makedirs(out_dir, exist_ok=True)
+    notes = args.notes or [d for d in os.environ.get('KOBO2MD_NOTES', '').split(os.pathsep) if d]
+    notes_dirs = [os.path.expanduser(d) for d in notes] or [out_dir]
+    for d in notes_dirs:
+        if not os.path.isdir(d):
+            print(f'✗ {d}: no such folder (--notes).', file=sys.stderr)
+            return 1
+    state_path = os.path.expanduser(args.state or default_state_path())
+    try:
+        state = load_state(state_path)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f'✗ {state_path}: {exc}', file=sys.stderr)
+        return 1
+
+    try:
+        done = exported_ids(notes_dirs)
+    except OSError as exc:
+        print(f'✗ {exc}', file=sys.stderr)
+        return 1
+    taken = set()
+    failed = False
+    for db in dbs:
+        device = args.device or device_id(db) or 'default'
+        if len(dbs) > 1:
+            print(f'== {device} ({os.path.dirname(os.path.dirname(db))})')
+        try:
+            export_device(db, device, args, state, out_dir, done, taken, tags)
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            print(f'✗ {device}: {exc}', file=sys.stderr)
+            failed = True
+            continue
+        if not args.dry_run:
+            save_state(state_path, state)  # after each Kobo, so one failing doesn't lose the others
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
