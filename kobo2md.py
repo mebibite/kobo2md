@@ -13,7 +13,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import string
 import sqlite3
 import sys
@@ -37,12 +36,18 @@ KOBO_HASH = re.compile(r'^kobo_hash: "([0-9a-f]+)"$', re.MULTILINE)
 FRONT_MATTER = re.compile(r'\A(---\n.*?\n---\n)(.*)\Z', re.DOTALL)
 # A serial number as found in .kobo/version; anything else isn't trusted as a device name.
 SERIAL = re.compile(r'[A-Za-z0-9_-]{1,64}')
-# Characters in a book's text that Markdown or a notes app would act on: HTML tags,
-# links and [[embeds]], and code spans or fences, which plugins such as Dataview run.
-MARKDOWN_SPECIAL = re.compile(r'([\\`<\[])')
-TILDE_FENCE = re.compile(r'^~~~', re.MULTILINE)
+# Characters in a book's text that Markdown or a notes app would act on: links and
+# [[embeds]], and code spans, which plugins such as Dataview run. < is written as &lt;
+# instead, so no HTML tag or Templater <% command is left in the file.
+MARKDOWN_SPECIAL = re.compile(r'([\\`\[])')
+# An & that starts an entity, which would otherwise show as the character it stands for.
+ENTITY_AMP = re.compile(r'&(?=#?[A-Za-z0-9]+;)')
+# A highlight ID as the Kobo writes it (a UUID); anything else can't be stored safely.
+SAFE_ID = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 # Longest a database may take to read before it is given up on.
 QUERY_SECONDS = 60
+# Largest database (with its -wal and -shm files) read; a Kobo's is far smaller.
+MAX_DB_BYTES = 1 << 30
 
 QUERY = '''
 SELECT b.BookmarkID, b.Type, b.Text, b.Annotation, b.DateCreated, b.DateModified,
@@ -138,7 +143,10 @@ def word_prefix(text, cut):
 
 
 def yaml_str(value):
-    return json.dumps(re.sub(r'\s+', ' ', value).strip(), ensure_ascii=False)
+    """`value` as a one-line YAML string. < is written as \\u003c, which YAML reads back
+    as <, so a book's title or author can't leave a Templater <% command in the file."""
+    text = json.dumps(re.sub(r'\s+', ' ', value).strip(), ensure_ascii=False)
+    return text.replace('<', '\\u003c')
 
 
 def split_authors(attribution):
@@ -159,17 +167,21 @@ def query_database(path):
 
     Any volume with a .kobo folder is read, so the file is treated as untrusted:
     opened read-only, its schema not trusted to call functions, Bookmark and content
-    required to be plain tables, and the query given QUERY_SECONDS at most.
+    required to be plain tables, text that isn't UTF-8 read as best it can be, and
+    the query given QUERY_SECONDS at most.
     """
     uri = pathlib.Path(path).resolve().as_uri() + '?mode=ro'
     # Close the connection before the folder is removed: Windows can't delete open files.
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.text_factory = lambda b: b.decode('utf-8', 'replace')
         if hasattr(sqlite3, 'SQLITE_DBCONFIG_DEFENSIVE'):  # Python 3.12+
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         conn.execute('PRAGMA trusted_schema = OFF')
+        # A plain table's SQL starts with CREATE TABLE (SQLite stores it that way); a
+        # virtual table's can't, whatever comment or spacing a crafted file puts first.
         tables = {name for (name,) in conn.execute(
             "SELECT lower(name) FROM sqlite_master WHERE type = 'table' "
-            "AND lower(sql) NOT LIKE 'create virtual table%'")}
+            "AND sql LIKE 'CREATE TABLE%'")}
         missing = [t for t in ('Bookmark', 'content') if t.lower() not in tables]
         if missing:
             raise ValueError(f'not a Kobo database: no {" or ".join(missing)} table')
@@ -183,15 +195,37 @@ def query_database(path):
             raise
 
 
+def copy_limited(src, dst, budget):
+    """Copy `src` to `dst`, giving up once more than `budget` bytes have been read.
+
+    Returns the budget left. Counting while copying, rather than checking the size
+    first, also holds for a file that grows while it is read.
+    """
+    with open(src, 'rb') as fin, open(dst, 'xb') as fout:
+        while True:
+            chunk = fin.read(1 << 20)
+            if not chunk:
+                return budget
+            budget -= len(chunk)
+            if budget < 0:
+                raise ValueError(f'database over {MAX_DB_BYTES >> 20} MiB; not a Kobo database?')
+            fout.write(chunk)
+
+
 def read_highlights(db_path):
     # Work on a copy: the device may still be writing, and we never want to touch it.
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, 'KoboReader.sqlite')
-        shutil.copy(db_path, copy)
+        budget = copy_limited(db_path, copy, MAX_DB_BYTES)
         for suffix in ('-wal', '-shm'):
-            if os.path.exists(db_path + suffix):
-                shutil.copy(db_path + suffix, copy + suffix)
+            # isfile: a pipe in their place would make reading wait forever.
+            if os.path.isfile(db_path + suffix):
+                budget = copy_limited(db_path + suffix, copy + suffix, budget)
         rows = query_database(copy)
+    unsafe = [r for r in rows if not SAFE_ID.fullmatch(as_text(r[0]))]
+    if unsafe:
+        # Its kobo_id couldn't be read back, so it would be exported again on every run.
+        say(f'~ {len(unsafe)} highlight(s) with an unexpected ID skipped', err=True)
     return [
         {
             'id': as_text(r[0]),
@@ -204,30 +238,37 @@ def read_highlights(db_path):
             'title': as_text(r[7]) or 'Untitled',
             'author': as_text(r[8]),
         }
-        for r in rows
+        for r in rows if SAFE_ID.fullmatch(as_text(r[0]))
     ]
 
 
-def escape_markdown(text):
-    """A book's text, shown as written rather than turned into HTML, links or code."""
-    return TILDE_FENCE.sub(r'\\~~~', MARKDOWN_SPECIAL.sub(r'\\\1', text))
+def escape_line(line):
+    """One line of text, shown as written rather than turned into HTML, links, code
+    or Templater commands. Escaping a whole line at a time, indentation included,
+    means a ~~~ fence is caught wherever it starts."""
+    rest = line.lstrip()
+    indent = line[:len(line) - len(rest)]
+    rest = ENTITY_AMP.sub(r'\\&', MARKDOWN_SPECIAL.sub(r'\\\1', rest)).replace('<', '&lt;')
+    return indent + ('\\' + rest if rest.startswith('~~~') else rest)
 
 
 def render_body(h):
     """The part of a note that comes from the Kobo: the highlight, then your note.
 
-    The highlight comes from the book, which may be anyone's, so it is escaped;
-    your note is your own and is kept as you typed it.
+    Both are escaped: the highlight comes from the book, which may be anyone's, and
+    any drive with a .kobo folder is read, so even the note may not be yours.
     """
     lines = []
     if h['text']:
-        text = re.sub(r'[ \t]+', ' ', escape_markdown(h['text']))
+        text = re.sub(r'[ \t]+', ' ', h['text'])
         text = re.sub(r'\n\s*\n\s*', '\n\n', text)  # one blank line between paragraphs
-        lines += ['> ' + line.strip() if line.strip() else '>' for line in text.splitlines()]
+        lines += ['> ' + escape_line(line.strip()) if line.strip() else '>'
+                  for line in text.splitlines()]
     if h['annotation']:
         if h['text']:
             lines.append('')
-        lines.append(h['annotation'])
+        # splitlines splits on more than Markdown does, so no line escapes unchecked.
+        lines += [escape_line(line) for line in h['annotation'].splitlines()]
     return '\n'.join(lines) + '\n'
 
 

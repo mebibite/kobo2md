@@ -240,12 +240,18 @@ Any drive with a `.kobo` folder is read, and a book's text can come from
 anyone, so kobo2md doesn't trust what it reads:
 
 - The database copy is opened read-only, with SQLite's defensive settings, and
-  must hold real `Bookmark` and `content` tables; a query that runs for over
-  60 seconds is stopped.
-- In the quoted highlight, `\`, `` ` ``, `<`, `[` and a leading `~~~` are
-  escaped with a backslash, so a book's text shows as written and can't add
-  HTML, links, embeds or code blocks (which plugins such as Dataview could
-  run) to your notes. The note you typed on the Kobo is kept as is.
+  must hold real `Bookmark` and `content` tables. A database over 1 GiB is not
+  read, a query that runs for over 60 seconds is stopped, and text that isn't
+  valid UTF-8 is read with `�` in place of the bad bytes.
+- In the highlight and in the note you typed on the Kobo, `\`, `` ` ``, `[`, a
+  `~~~` starting a line and an `&` starting an entity are escaped with a
+  backslash, and `<` is written as `&lt;`. Rendered, the text looks as written,
+  but a book can't add HTML, links, embeds, code blocks (which plugins such as
+  Dataview could run) or Templater `<% %>` commands to your notes. In the front
+  matter, `<` in a title or author is written as `\u003c`, which YAML reads
+  back as `<`.
+- Highlights whose ID isn't the usual Kobo format are skipped with a warning,
+  as their `kobo_id` couldn't be read back.
 - New notes never overwrite a file or write through a symlink, and files in
   the notes folders that aren't regular files are skipped.
 - Control characters in names are not printed to the terminal, and a serial
