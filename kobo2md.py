@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 KOBO_DB = os.path.join('.kobo', 'KoboReader.sqlite')
 # Where to look without a mount table; a Kobo's volume can be KOBOeReader, 'KOBOeReader 1', …
@@ -48,6 +48,8 @@ SAFE_ID = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 QUERY_SECONDS = 60
 # Largest database (with its -wal and -shm files) read; a Kobo's is far smaller.
 MAX_DB_BYTES = 1 << 30
+# How far past this computer's clock a date may be before it is taken as wrong.
+FUTURE_MARGIN = timedelta(days=1)
 
 QUERY = '''
 SELECT b.BookmarkID, b.Type, b.Text, b.Annotation, b.DateCreated, b.DateModified,
@@ -423,7 +425,15 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
     `done` maps the ID of every highlight already exported to its note.
     Returns the number of notes written.
     """
+    # Later than this, a date can only come from a wrong clock or a crafted database.
+    # Kobo dates are UTC; the margin allows for this computer's clock being off.
+    future = (datetime.now(timezone.utc).replace(tzinfo=None) + FUTURE_MARGIN).strftime('%Y-%m-%d %H:%M:%S')
     last_sync = state.get('devices', {}).get(device, {}).get('last_sync', EPOCH)
+    if last_sync > future:
+        # Kept from a run before future dates were ignored. Starting over is safe:
+        # highlights already exported are recognized by their kobo_id.
+        say(f'~ {device}: delta date {last_sync} is in the future; looking at every highlight', err=True)
+        last_sync = EPOCH
     if args.all:
         since = EPOCH
     elif args.since:
@@ -465,8 +475,15 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
         done[h['id']] = path  # the same highlight can be on several Kobos
         say(f'✓ {path}{dry}')
 
+    # A date in the future would become the delta date, and every highlight made
+    # before it, so every new one, would then be skipped. Those dates are left out.
+    dates = [d for h in highlights for d in (h['created'], h['modified'])]
+    ahead = sum(1 for h in highlights if max(h['created'], h['modified']) > future)
+    if ahead:
+        say(f'~ {device}: {ahead} highlight(s) dated in the future, not used for the delta; '
+            "is the Kobo's clock right?", err=True)
     if not args.dry_run:
-        latest = max(max(h['created'], h['modified']) for h in highlights)
+        latest = max([d for d in dates if d <= future], default=EPOCH)
         entry = state.setdefault('devices', {}).setdefault(device, {})
         entry['last_sync'] = max(latest, last_sync)
     books = len({h['volume'] for h in new})

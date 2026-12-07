@@ -147,7 +147,12 @@ The dates are kept outside your notes folder, in a state file:
 ```
 
 `last_sync` is the newest highlight date on the device, in UTC as the Kobo
-stores it. Use `--state` or `$KOBO2MD_STATE` for another file, and `--device`
+stores it. Dates more than a day ahead of your computer's clock, from a Kobo
+whose clock is wrong or a database that isn't really from a Kobo, are left out
+of it with a warning: otherwise every highlight made before that date would be
+skipped. A `last_sync` already in the future is ignored, and that Kobo's
+highlights are all looked at again; ones already exported aren't written twice.
+Use `--state` or `$KOBO2MD_STATE` for another file, and `--device`
 when reading a copied database with no `version` file next to it (otherwise
 its date is kept under `default`).
 
