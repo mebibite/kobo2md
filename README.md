@@ -99,7 +99,7 @@ word, with no trailing punctuation:
 title: "Lorem Ipsum"
 author:
   - "[[Jane Doe]]"
-type: note
+type: "note"
 highlighted: 2024-01-02
 created: 2026-10-07
 kobo_id: "6f1c…"
@@ -207,7 +207,7 @@ BindsTo=run-media-%u-KOBOeReader.mount
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/kobo2md --output "%h/notes/inbox" --notes "%h/notes"
+ExecStart=%h/.local/bin/kobo2md --db "/run/media/%u/KOBOeReader/.kobo/KoboReader.sqlite" --output "%h/notes/inbox" --notes "%h/notes"
 
 [Install]
 WantedBy=run-media-%u-KOBOeReader.mount
@@ -218,6 +218,11 @@ systemctl --user daemon-reload
 systemctl --user enable kobo2md.service
 journalctl --user -u kobo2md      # what the last runs did
 ```
+
+`--db` makes the service read only the volume that started it, not every
+drive connected at the time. Any drive labelled `KOBOeReader` starts it,
+Kobo or not, which is why kobo2md treats the database as untrusted (see
+[How it works](#how-it-works)).
 
 systemd doesn't look for commands in `~/.local/bin`, hence the full
 `%h/.local/bin/kobo2md` path, nor read your shell's `KOBO2MD_*` variables,
@@ -230,6 +235,22 @@ output folder. The unit name comes from the mount point:
 kobo2md copies `.kobo/KoboReader.sqlite` from the e-reader to a temporary
 folder and reads that copy, so it never writes to the device. Highlights come
 from the `Bookmark` table, joined with `content` for the book title and author.
+
+Any drive with a `.kobo` folder is read, and a book's text can come from
+anyone, so kobo2md doesn't trust what it reads:
+
+- The database copy is opened read-only, with SQLite's defensive settings, and
+  must hold real `Bookmark` and `content` tables; a query that runs for over
+  60 seconds is stopped.
+- In the quoted highlight, `\`, `` ` ``, `<`, `[` and a leading `~~~` are
+  escaped with a backslash, so a book's text shows as written and can't add
+  HTML, links, embeds or code blocks (which plugins such as Dataview could
+  run) to your notes. The note you typed on the Kobo is kept as is.
+- New notes never overwrite a file or write through a symlink, and files in
+  the notes folders that aren't regular files are skipped.
+- Control characters in names are not printed to the terminal, and a serial
+  number in `.kobo/version` that isn't letters, digits, `-` or `_` is ignored,
+  so the delta date is kept under `default`.
 
 ## License
 

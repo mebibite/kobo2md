@@ -11,12 +11,14 @@ import glob
 import hashlib
 import json
 import os
+import pathlib
 import re
 import shutil
 import string
 import sqlite3
 import sys
 import tempfile
+import time
 import unicodedata
 from datetime import date, datetime
 
@@ -33,6 +35,14 @@ WINDOWS_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])
 KOBO_ID = re.compile(r'^kobo_id: "([^"\n]+)"$', re.MULTILINE)
 KOBO_HASH = re.compile(r'^kobo_hash: "([0-9a-f]+)"$', re.MULTILINE)
 FRONT_MATTER = re.compile(r'\A(---\n.*?\n---\n)(.*)\Z', re.DOTALL)
+# A serial number as found in .kobo/version; anything else isn't trusted as a device name.
+SERIAL = re.compile(r'[A-Za-z0-9_-]{1,64}')
+# Characters in a book's text that Markdown or a notes app would act on: HTML tags,
+# links and [[embeds]], and code spans or fences, which plugins such as Dataview run.
+MARKDOWN_SPECIAL = re.compile(r'([\\`<\[])')
+TILDE_FENCE = re.compile(r'^~~~', re.MULTILINE)
+# Longest a database may take to read before it is given up on.
+QUERY_SECONDS = 60
 
 QUERY = '''
 SELECT b.BookmarkID, b.Type, b.Text, b.Annotation, b.DateCreated, b.DateModified,
@@ -42,6 +52,16 @@ JOIN content c ON b.VolumeID = c.ContentID
 WHERE COALESCE(TRIM(b.Text), '') != '' OR COALESCE(TRIM(b.Annotation), '') != ''
 ORDER BY c.Title, b.VolumeID, b.ContentID, b.ChapterProgress, b.DateCreated
 '''
+
+
+def shown(text):
+    """`text` safe to print: control and format characters, such as escape sequences
+    or bidi overrides in a device or file name, become U+FFFD."""
+    return ''.join('�' if unicodedata.category(c) in ('Cc', 'Cf') else c for c in str(text))
+
+
+def say(message, err=False):
+    print(shown(message), file=sys.stderr if err else sys.stdout)
 
 
 def mount_points():
@@ -102,7 +122,8 @@ def clean_name(text):
     # Drop invisible format characters (soft hyphens, zero-width spaces, …).
     name = ''.join(c for c in name if unicodedata.category(c) != 'Cf')
     # Windows forbids <>:"/\\|?* and control characters; # ^ [ ] break wiki-style [[links]].
-    name = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f\x7f]', ' ', name)
+    # C1 controls (\x80-\x9f) go too, as some terminals act on them when the name is printed.
+    name = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f\x7f-\x9f]', ' ', name)
     name = re.sub(r'\s+', ' ', name).strip().lstrip('.')
     # Keep well under the 255-byte name limit, leaving room for ' 99.md'.
     # word_prefix also drops trailing dots and spaces, which Windows doesn't allow.
@@ -124,6 +145,44 @@ def split_authors(attribution):
     return [a.strip() for a in re.split(r'\s*(?:,|;|&|\band\b)\s*', attribution or '') if a.strip()]
 
 
+def as_text(value):
+    """A database value as text, whatever type the column really holds."""
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace')
+    return str(value)
+
+
+def query_database(path):
+    """Run QUERY on a database that may not come from a Kobo at all.
+
+    Any volume with a .kobo folder is read, so the file is treated as untrusted:
+    opened read-only, its schema not trusted to call functions, Bookmark and content
+    required to be plain tables, and the query given QUERY_SECONDS at most.
+    """
+    uri = pathlib.Path(path).resolve().as_uri() + '?mode=ro'
+    # Close the connection before the folder is removed: Windows can't delete open files.
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        if hasattr(sqlite3, 'SQLITE_DBCONFIG_DEFENSIVE'):  # Python 3.12+
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+        conn.execute('PRAGMA trusted_schema = OFF')
+        tables = {name for (name,) in conn.execute(
+            "SELECT lower(name) FROM sqlite_master WHERE type = 'table' "
+            "AND lower(sql) NOT LIKE 'create virtual table%'")}
+        missing = [t for t in ('Bookmark', 'content') if t.lower() not in tables]
+        if missing:
+            raise ValueError(f'not a Kobo database: no {" or ".join(missing)} table')
+        deadline = time.monotonic() + QUERY_SECONDS
+        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+        try:
+            return conn.execute(QUERY).fetchall()
+        except sqlite3.OperationalError:
+            if time.monotonic() > deadline:
+                raise ValueError(f'database took over {QUERY_SECONDS} s to read; not a Kobo database?')
+            raise
+
+
 def read_highlights(db_path):
     # Work on a copy: the device may still be writing, and we never want to touch it.
     with tempfile.TemporaryDirectory() as tmp:
@@ -132,30 +191,37 @@ def read_highlights(db_path):
         for suffix in ('-wal', '-shm'):
             if os.path.exists(db_path + suffix):
                 shutil.copy(db_path + suffix, copy + suffix)
-        # Close the connection before the folder is removed: Windows can't delete open files.
-        with contextlib.closing(sqlite3.connect(copy)) as conn:
-            rows = conn.execute(QUERY).fetchall()
+        rows = query_database(copy)
     return [
         {
-            'id': r[0],
-            'type': r[1],
-            'text': (r[2] or '').strip(),
-            'annotation': (r[3] or '').strip(),
-            'created': normalize_date(r[4]),
-            'modified': normalize_date(r[5]),
-            'volume': r[6],
-            'title': r[7] or 'Untitled',
-            'author': r[8] or '',
+            'id': as_text(r[0]),
+            'type': as_text(r[1]),
+            'text': as_text(r[2]).strip(),
+            'annotation': as_text(r[3]).strip(),
+            'created': normalize_date(as_text(r[4])),
+            'modified': normalize_date(as_text(r[5])),
+            'volume': as_text(r[6]),
+            'title': as_text(r[7]) or 'Untitled',
+            'author': as_text(r[8]),
         }
         for r in rows
     ]
 
 
+def escape_markdown(text):
+    """A book's text, shown as written rather than turned into HTML, links or code."""
+    return TILDE_FENCE.sub(r'\\~~~', MARKDOWN_SPECIAL.sub(r'\\\1', text))
+
+
 def render_body(h):
-    """The part of a note that comes from the Kobo: the highlight, then your note."""
+    """The part of a note that comes from the Kobo: the highlight, then your note.
+
+    The highlight comes from the book, which may be anyone's, so it is escaped;
+    your note is your own and is kept as you typed it.
+    """
     lines = []
     if h['text']:
-        text = re.sub(r'[ \t]+', ' ', h['text'])
+        text = re.sub(r'[ \t]+', ' ', escape_markdown(h['text']))
         text = re.sub(r'\n\s*\n\s*', '\n\n', text)  # one blank line between paragraphs
         lines += ['> ' + line.strip() if line.strip() else '>' for line in text.splitlines()]
     if h['annotation']:
@@ -177,9 +243,11 @@ def body_hash(body):
 def render_note(h, tags):
     body = render_body(h)
     lines = ['---', f'title: {yaml_str(h["title"])}', 'author:']
-    lines += [f'  - {yaml_str(f"[[{a}]]")}' for a in split_authors(h['author'])]
+    # [ or ] in a name would end its [[link]] early.
+    authors = split_authors(re.sub(r'[\[\]]', ' ', h['author']))
+    lines += [f'  - {yaml_str(f"[[{a}]]")}' for a in authors]
     lines += [
-        f'type: {h["type"] or "highlight"}',
+        f'type: {yaml_str(h["type"] or "highlight")}',
         f'highlighted: {h["created"][:10]}',
         f'created: {date.today().isoformat()}',
         f'kobo_id: {yaml_str(h["id"])}',
@@ -237,7 +305,8 @@ def unique_path(out_dir, base, taken):
     path = os.path.join(out_dir, f'{base}.md')
     i = 1
     # macOS and Windows file systems are case-insensitive: 'Dune' and 'dune' collide.
-    while os.path.exists(path) or path.casefold() in taken:
+    # lexists: a symlink, even a broken one, counts as taken, so no note is written through it.
+    while os.path.lexists(path) or path.casefold() in taken:
         path = os.path.join(out_dir, f'{base} {i}.md')
         i += 1
     taken.add(path.casefold())
@@ -254,10 +323,17 @@ def exported_notes(notes_dirs):
             paths.update(os.path.join(root, name) for name in files if name.endswith('.md'))
     notes = {}
     for path in sorted(paths):
-        # Notes written by other tools may not be UTF-8; the kobo_id line still is.
-        with open(path, encoding='utf-8', errors='replace') as f:
-            for kobo_id in KOBO_ID.findall(f.read(4096)):
-                notes.setdefault(kobo_id, path)
+        # Skip broken symlinks, pipes and the like: reading a pipe would wait forever.
+        if not os.path.isfile(path):
+            continue
+        try:
+            # Notes written by other tools may not be UTF-8; the kobo_id line still is.
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for kobo_id in KOBO_ID.findall(f.read(4096)):
+                    notes.setdefault(kobo_id, path)
+        except OSError as exc:
+            say(f'~ {path}: {exc.strerror or exc}; skipped, so its highlight may be exported again',
+                err=True)
     return notes
 
 
@@ -277,9 +353,9 @@ def device_id(db_path):
     try:
         with open(os.path.join(os.path.dirname(db_path), 'version'), encoding='utf-8') as f:
             serial = f.read().split(',')[0].strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
-    return serial or None
+    return serial if SERIAL.fullmatch(serial) else None
 
 
 def load_state(path):
@@ -317,7 +393,7 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
 
     delta = [h for h in highlights if h['created'] > since or h['modified'] > since]
     if not delta:
-        print(f'Nothing new from {device} since {since}.')
+        say(f'Nothing new from {device} since {since}.')
         return 0
 
     dry = ' (dry run)' if args.dry_run else ''
@@ -330,22 +406,23 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
         result = update_note(path, h, args.dry_run)
         if result == 'updated':
             updated += 1
-            print(f'↻ {path}{dry}')
+            say(f'↻ {path}{dry}')
         # Report a note left as is once, not on every run with --all or an old --since.
         elif h['modified'] > last_sync and result == 'edited':
-            print(f'~ {path}: changed on the Kobo, but you edited the note; left as is')
+            say(f'~ {path}: changed on the Kobo, but you edited the note; left as is')
         elif h['modified'] > last_sync and result == 'unknown':
-            print(f'~ {path}: changed on the Kobo, but the note was exported by an older '
-                  'kobo2md; left as is')
+            say(f'~ {path}: changed on the Kobo, but the note was exported by an older '
+                'kobo2md; left as is')
 
     new = [h for h in delta if h['id'] not in done]
     for h in new:
         path = unique_path(out_dir, note_base(h), taken)
         if not args.dry_run:
-            with open(path, 'w', encoding='utf-8') as f:
+            # 'x': never overwrite, nor follow a symlink put there since unique_path looked.
+            with open(path, 'x', encoding='utf-8') as f:
                 f.write(render_note(h, tags))
         done[h['id']] = path  # the same highlight can be on several Kobos
-        print(f'✓ {path}{dry}')
+        say(f'✓ {path}{dry}')
 
     if not args.dry_run:
         latest = max(max(h['created'], h['modified']) for h in highlights)
@@ -354,7 +431,7 @@ def export_device(db, device, args, state, out_dir, done, taken, tags):
     books = len({h['volume'] for h in new})
     done_here = [f'{len(new)} note(s) from {books} book(s)'] if new else []
     done_here += [f'{updated} note(s) updated'] if updated else []
-    print(f'{", ".join(done_here)} on {device}.' if done_here else f'Nothing new to add from {device}.')
+    say(f'{", ".join(done_here)} on {device}.' if done_here else f'Nothing new to add from {device}.')
     return len(new)
 
 
@@ -392,16 +469,16 @@ def main():
 
     if args.db:
         if not os.path.isfile(args.db):
-            print(f'✗ {args.db} not found.', file=sys.stderr)
+            say(f'✗ {args.db} not found.', err=True)
             return 1
         dbs = [args.db]
     else:
         dbs = find_databases()
         if not dbs:
-            print('✗ No Kobo found. Is your Kobo connected and mounted? (or pass --db)', file=sys.stderr)
+            say('✗ No Kobo found. Is your Kobo connected and mounted? (or pass --db)', err=True)
             return 1
         if args.device and len(dbs) > 1:
-            print(f'✗ --device needs --db when several Kobos are connected ({len(dbs)} found).', file=sys.stderr)
+            say(f'✗ --device needs --db when several Kobos are connected ({len(dbs)} found).', err=True)
             return 2
 
     out_dir = os.path.expanduser(args.output)
@@ -410,30 +487,30 @@ def main():
     notes_dirs = [os.path.expanduser(d) for d in notes] or [out_dir]
     for d in notes_dirs:
         if not os.path.isdir(d):
-            print(f'✗ {d}: no such folder (--notes).', file=sys.stderr)
+            say(f'✗ {d}: no such folder (--notes).', err=True)
             return 1
     state_path = os.path.expanduser(args.state or default_state_path())
     try:
         state = load_state(state_path)
     except (OSError, json.JSONDecodeError) as exc:
-        print(f'✗ {state_path}: {exc}', file=sys.stderr)
+        say(f'✗ {state_path}: {exc}', err=True)
         return 1
 
     try:
         done = exported_notes(notes_dirs)
     except OSError as exc:
-        print(f'✗ {exc}', file=sys.stderr)
+        say(f'✗ {exc}', err=True)
         return 1
     taken = set()
     failed = False
     for db in dbs:
         device = args.device or device_id(db) or 'default'
         if len(dbs) > 1:
-            print(f'== {device} ({os.path.dirname(os.path.dirname(db))})')
+            say(f'== {device} ({os.path.dirname(os.path.dirname(db))})')
         try:
             export_device(db, device, args, state, out_dir, done, taken, tags)
         except (ValueError, sqlite3.Error, OSError) as exc:
-            print(f'✗ {device}: {exc}', file=sys.stderr)
+            say(f'✗ {device}: {exc}', err=True)
             failed = True
             continue
         if not args.dry_run:
